@@ -1,0 +1,13 @@
+# Claude Code statusline display config — copy to ~/.claude/statusline.conf
+#
+# Controls how the rate-limit reset times ("current" 5h, "weekly" 7d) are rendered.
+# Resolution order: environment variables > this file > built-in defaults.
+# Built-in defaults: host local time, 24-hour clock.
+
+# Timezone for displayed reset times.
+#   - an IANA zone name, e.g. Europe/Warsaw, America/New_York, Asia/Tokyo
+#   - "system" (or leave unset) to use the host's local timezone
+STATUSLINE_TIMEZONE=system
+
+# Clock format: 24h or 12h
+STATUSLINE_FORMAT=24h

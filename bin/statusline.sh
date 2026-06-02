@@ -50,27 +50,52 @@ build_bar() {
     printf "${bar_color}${filled_str}${dim}${empty_str}${reset}"
 }
 
+# Run `date` honoring $statusline_tz (set later from settings). When that
+# global is empty/"system", use host local time with NO TZ prefix — POSIX
+# treats an empty TZ as UTC, which would be wrong for "system". Tries BSD
+# (date -j -r) first, then falls back to GNU (date -d @epoch).
+_tzdate() {
+    local epoch=$1 bsdfmt=$2 gnufmt=$3 out=""
+    if [ -n "$statusline_tz" ]; then
+        out=$(TZ="$statusline_tz" date -j -r "$epoch" +"$bsdfmt" 2>/dev/null)
+        [ -z "$out" ] && out=$(TZ="$statusline_tz" date -d "@$epoch" +"$gnufmt" 2>/dev/null)
+    else
+        out=$(date -j -r "$epoch" +"$bsdfmt" 2>/dev/null)
+        [ -z "$out" ] && out=$(date -d "@$epoch" +"$gnufmt" 2>/dev/null)
+    fi
+    printf '%s' "$out"
+}
+
 format_epoch_time() {
     local epoch=$1
     local style=$2
     [ -z "$epoch" ] || [ "$epoch" = "null" ] || [ "$epoch" = "0" ] && return
 
+    local twelve=0
+    [ "$statusline_fmt" = "12h" ] && twelve=1
+
     local result=""
     case "$style" in
         time)
-            result=$(date -j -r "$epoch" +"%l:%M%p" 2>/dev/null)
-            [ -z "$result" ] && result=$(date -d "@$epoch" +"%l:%M%P" 2>/dev/null)
-            result=$(echo "$result" | sed 's/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
+            if [ "$twelve" -eq 1 ]; then
+                result=$(_tzdate "$epoch" "%l:%M%p" "%l:%M%P")
+                result=$(printf '%s' "$result" | sed 's/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
+            else
+                result=$(_tzdate "$epoch" "%H:%M" "%H:%M")
+            fi
             ;;
         datetime)
-            result=$(date -j -r "$epoch" +"%b %-d, %l:%M%p" 2>/dev/null)
-            [ -z "$result" ] && result=$(date -d "@$epoch" +"%b %-d, %l:%M%P" 2>/dev/null)
-            result=$(echo "$result" | sed 's/  / /g; s/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
+            if [ "$twelve" -eq 1 ]; then
+                result=$(_tzdate "$epoch" "%b %-d, %l:%M%p" "%b %-d, %l:%M%P")
+                result=$(printf '%s' "$result" | sed 's/  / /g; s/^ //; s/\.//g' | tr '[:upper:]' '[:lower:]')
+            else
+                result=$(_tzdate "$epoch" "%b %-d, %H:%M" "%b %-d, %H:%M")
+                result=$(printf '%s' "$result" | tr '[:upper:]' '[:lower:]')
+            fi
             ;;
         *)
-            result=$(date -j -r "$epoch" +"%b %-d" 2>/dev/null)
-            [ -z "$result" ] && result=$(date -d "@$epoch" +"%b %-d" 2>/dev/null)
-            result=$(echo "$result" | tr '[:upper:]' '[:lower:]')
+            result=$(_tzdate "$epoch" "%b %-d" "%b %-d")
+            result=$(printf '%s' "$result" | tr '[:upper:]' '[:lower:]')
             ;;
     esac
     printf "%s" "$result"
@@ -108,14 +133,17 @@ iso_to_epoch() {
 }
 
 # ── Extract JSON data ───────────────────────────────────
-model_name=$(echo "$input" | jq -r '.model.display_name // "Claude"')
-
-size=$(echo "$input" | jq -r '.context_window.context_window_size // 200000')
+# One jq pass extracts all top-line fields (was 5 separate jq spawns).
+IFS=$'\t' read -r model_name size input_tokens cache_create cache_read <<EOF
+$(echo "$input" | jq -r '
+  [ (.model.display_name // "Claude"),
+    (.context_window.context_window_size // 200000),
+    (.context_window.current_usage.input_tokens // 0),
+    (.context_window.current_usage.cache_creation_input_tokens // 0),
+    (.context_window.current_usage.cache_read_input_tokens // 0)
+  ] | @tsv')
+EOF
 [ "$size" -eq 0 ] 2>/dev/null && size=200000
-
-input_tokens=$(echo "$input" | jq -r '.context_window.current_usage.input_tokens // 0')
-cache_create=$(echo "$input" | jq -r '.context_window.current_usage.cache_creation_input_tokens // 0')
-cache_read=$(echo "$input" | jq -r '.context_window.current_usage.cache_read_input_tokens // 0')
 current=$(( input_tokens + cache_create + cache_read ))
 
 if [ "$size" -gt 0 ]; then
@@ -130,6 +158,28 @@ if [ -f "$settings_path" ]; then
     effort=$(jq -r '.effortLevel // "default"' "$settings_path" 2>/dev/null)
 fi
 
+# ── Statusline display config (timezone + clock format) ──
+# Resolution order: env vars > ~/.claude/statusline.conf (KEY=VALUE) > defaults.
+# Defaults: system local time + 24h.
+#   STATUSLINE_TIMEZONE = IANA zone (e.g. Europe/Warsaw) | "system" (host local)
+#   STATUSLINE_FORMAT   = "24h" | "12h"
+# (Claude Code's settings.json rejects unknown keys, so this lives in its own
+# file. Copy statusline.conf.example to ~/.claude/statusline.conf to customize.)
+statusline_tz="${STATUSLINE_TIMEZONE:-}"
+statusline_fmt="${STATUSLINE_FORMAT:-}"
+sl_conf="$HOME/.claude/statusline.conf"
+if [ -f "$sl_conf" ]; then
+    _sl_get() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$sl_conf" 2>/dev/null | tail -n1 | sed 's/[[:space:]]*$//'; }
+    [ -z "$statusline_tz" ]  && statusline_tz=$(_sl_get STATUSLINE_TIMEZONE)
+    [ -z "$statusline_fmt" ] && statusline_fmt=$(_sl_get STATUSLINE_FORMAT)
+fi
+[ -z "$statusline_tz" ]  && statusline_tz="system"
+[ -z "$statusline_fmt" ] && statusline_fmt="24h"
+# "system"/local => no TZ prefix (host local time, NOT forced UTC per POSIX).
+case "$statusline_tz" in
+    system|System|SYSTEM|local|Local) statusline_tz="" ;;
+esac
+
 # ── LINE 1: Model │ Context % │ Directory (branch) │ Session │ Effort ──
 pct_color=$(color_for_pct "$pct_used")
 cwd=$(echo "$input" | jq -r '.cwd // ""')
@@ -138,9 +188,9 @@ dirname=$(basename "$cwd")
 
 git_branch=""
 git_dirty=""
-if git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git_branch=$(git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null)
-    if [ -n "$(git -C "$cwd" --no-optional-locks status --porcelain 2>/dev/null)" ]; then
+if timeout 1 git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git_branch=$(timeout 1 git -C "$cwd" symbolic-ref --short HEAD 2>/dev/null)
+    if [ -n "$(timeout 1 git -C "$cwd" --no-optional-locks status --porcelain 2>/dev/null)" ]; then
         git_dirty="*"
     fi
 fi
@@ -251,7 +301,7 @@ if ! $has_stdin_rates; then
         fi
 
         if [ -n "$token" ] && [ "$token" != "null" ]; then
-            response=$(curl -s --max-time 5 \
+            response=$(curl -s --max-time 2 \
                 -H "Accept: application/json" \
                 -H "Content-Type: application/json" \
                 -H "Authorization: Bearer $token" \
@@ -319,9 +369,16 @@ if [ "$extra_enabled" = "true" ] && [ -n "$usage_data" ]; then
     extra_bar=$(build_bar "$extra_pct" "$bar_width")
     extra_pct_color=$(color_for_pct "$extra_pct")
 
-    extra_reset=$(date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
-    if [ -z "$extra_reset" ]; then
-        extra_reset=$(date -d "$(date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+    if [ -n "$statusline_tz" ]; then
+        extra_reset=$(TZ="$statusline_tz" date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        if [ -z "$extra_reset" ]; then
+            extra_reset=$(TZ="$statusline_tz" date -d "$(TZ="$statusline_tz" date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        fi
+    else
+        extra_reset=$(date -v+1m -v1d +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        if [ -z "$extra_reset" ]; then
+            extra_reset=$(date -d "$(date +%Y-%m-01) +1 month" +"%b %-d" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+        fi
     fi
 
     [ -n "$rate_lines" ] && rate_lines+="\n"
